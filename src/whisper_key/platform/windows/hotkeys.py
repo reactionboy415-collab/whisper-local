@@ -4,6 +4,7 @@
 # and Start menu suppression for chords that contain the Win key (issue #51).
 # macOS mirror: platform/macos/hotkeys.py (NSEvent taps).
 import logging
+import threading
 import time
 
 from global_hotkeys import (clear_hotkeys, register_hotkeys, start_checking_hotkeys,
@@ -44,6 +45,15 @@ def _contains_win_key(normalized_hotkey: str) -> bool:
     return any(part.strip() in _WIN_KEY_NAMES for part in normalized_hotkey.split('+'))
 
 
+def _wrap_async(callback):
+    """Wraps a callback to run in a background thread to avoid blocking the hook thread."""
+    if not callable(callback):
+        return callback
+    def async_wrapper(*args, **kwargs):
+        threading.Thread(target=callback, args=args, kwargs=kwargs, daemon=True).start()
+    return async_wrapper
+
+
 # global-hotkeys polls GetAsyncKeyState, so it sees keys but can't consume them:
 # releasing Win after Ctrl+Win would still open Start (issue #51). The library
 # calls a press callback once per press, the moment the whole chord is down, so
@@ -53,14 +63,23 @@ def _with_start_menu_suppressed(press_callback):
     if press_callback is None:
         return None
 
-    def press():
+    def press(*args, **kwargs):
         try:
             keyboard.suppress_start_menu()
         except Exception as e:
             # Worst case Start opens; the hotkey itself must still fire, and an
             # exception escaping here would kill the library's checker thread.
             logger.debug(f"Start menu suppression failed: {e}")
-        press_callback()
+        
+        # Offload the actual callback to a thread to avoid blocking the 
+        # low-level Windows hook, which would cause Windows to revoke it if the 
+        # callback exceeds LowLevelHooksTimeout (typically 200ms).
+        threading.Thread(
+            target=press_callback, 
+            args=args, 
+            kwargs=kwargs, 
+            daemon=True
+        ).start()
     return press
 
 # REPLACES the current bindings — it does not add to them. The macOS mirror
@@ -78,9 +97,21 @@ def register(bindings: list):
     for binding in bindings:
         hotkey = _normalize_hotkey(binding[0])
         press_callback = binding[1] if len(binding) > 1 else None
+        
+        # Wrap callbacks to be async to prevent Windows from killing the hook
+        # due to LowLevelHooksTimeout (issue #92).
         if _contains_win_key(hotkey):
             press_callback = _with_start_menu_suppressed(press_callback)
-        normalized.append([hotkey, press_callback] + binding[2:])
+        else:
+            press_callback = _wrap_async(press_callback)
+        
+        new_binding = [hotkey, press_callback]
+        if len(binding) > 2:
+            # Also wrap release callbacks and any other parameters at index 2+
+            for i in range(2, len(binding)):
+                new_binding.append(_wrap_async(binding[i]))
+
+        normalized.append(new_binding)
     register_hotkeys(normalized)
 
 def start():
